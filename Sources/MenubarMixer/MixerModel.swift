@@ -355,7 +355,8 @@ final class MixerModel: ObservableObject {
             ch.status = ch.isRunning || ch.needsTap ? .needsPermission : .idle
             return
         }
-        let wanted = liveMeters || ch.needsTap
+        // Meter-only taps keep the output device and coreaudiod busy, so they only run while the panel is open.
+        let wanted = (liveMeters && panelVisible) || ch.needsTap
         guard wanted, let output = resolvedOutput(for: ch) else {
             stopTap(ch)
             if ch.status != .idle { ch.status = .idle }
@@ -419,6 +420,12 @@ final class MixerModel: ObservableObject {
             let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.updateMeters() }
             RunLoop.main.add(t, forMode: .common)
             meterTimer = t
+        } else {
+            // Drop the meter-only taps a moment after closing, so a quick reopen doesn't rebuild them.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, !self.panelVisible else { return }
+                self.reconcile()
+            }
         }
     }
 

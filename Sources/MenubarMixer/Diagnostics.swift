@@ -202,6 +202,11 @@ enum Diagnostics {
                     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: png))
                     log("debug-open: saved \(png)")
                 }
+                // `--debug-close` clicks the status item again, to check what happens when the panel closes.
+                if CommandLine.arguments.contains("--debug-close") {
+                    button.performClick(nil)
+                    log("debug-open: clicked status item again to close")
+                }
             }
         }
     }
