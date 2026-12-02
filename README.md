@@ -13,7 +13,7 @@ A native SwiftUI menu-bar volume mixer for macOS 14.4+, styled after Control Cen
 
 ## Install (download)
 
-1. Download `Menubar-Mixer-1.0.zip` from the [latest release](../../releases/latest) and unzip it. It runs on Apple silicon and Intel.
+1. Download the `Menubar-Mixer-<version>.zip` file from the [latest release](../../releases/latest) and unzip it. It runs on Apple silicon and Intel.
 2. Move **Menubar Mixer.app** to Applications and open it.
 3. The app isn't notarized, so macOS blocks the first launch. Open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. Alternatively, run this once:
    ```sh
@@ -28,7 +28,6 @@ The icon (three sliders) appears in the menu bar. If you don't see it, your menu
 Needs macOS 14.4+ and the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn't required.
 
 ```sh
-chmod +x make-app.sh       # once, after cloning
 ./make-app.sh              # builds "Menubar Mixer.app" here (SwiftPM + ad-hoc codesign)
 open "Menubar Mixer.app"   # always launch via open/Finder, not the raw binary
 ./make-app.sh --install    # also copy to ~/Applications and launch from there
