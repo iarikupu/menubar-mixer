@@ -41,7 +41,7 @@ The bundle is ad-hoc signed with an identifier-only designated requirement, so t
 
 For each playing app, `CATapDescription` + `AudioHardwareCreateProcessTap` taps all of that app's audio processes, muting the original (`mutedWhenTapped`). Browser helper processes roll up into the browser. A private aggregate device (tap in → output device) plays the audio back with a gain applied in the IOProc.
 
-Every app gets its own aggregate device, so each app can also be routed to a different speaker. Apps you haven't adjusted get a listen-only tap that only feeds the level meter and leaves their audio untouched. Turn off *Live level meters* in the ⋯ menu to skip that. Adjusting or re-routing an app takes over all of its audio.
+Every app gets its own aggregate device, so each app can also be routed to a different speaker. While the panel is open, apps you haven't adjusted get a listen-only tap that only feeds the level meter and leaves their audio untouched. These taps are removed a few seconds after the panel closes, so they cost no battery in the background. Turn off *Live level meters* in the ⋯ menu to skip them entirely. Adjusting or re-routing an app takes over all of its audio.
 
 Settings are stored in UserDefaults. ⋯ → *Launch at login* uses `SMAppService`, and macOS may ask you to approve it under Login Items.
 
