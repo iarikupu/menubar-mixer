@@ -21,7 +21,7 @@ A native SwiftUI menu-bar volume mixer for macOS 14.4+, styled after Control Cen
    ```
 4. Allow **System Audio Recording** when asked. Without it, the master volume and output picker still work, but per-app sliders are disabled.
 
-The icon (three sliders) appears in the menu bar. If you don't see it, your menu bar may be full: on a notched MacBook, extra icons hide behind the notch. Remove or ⌘-drag away a few other icons.
+The icon (three sliders) appears in the menu bar. If you don't see it, your menu bar may be full: on a notched MacBook, extra icons hide behind the notch. Remove or ⌘-drag away a few other icons. While the icon is hidden, open the app again from Finder or Spotlight and the panel appears in the top-right corner.
 
 ## Build from source
 

@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 
 APP="Menubar Mixer.app"
 BUNDLE_ID="local.menubarmixer.app"
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 INSTALL=0; RELEASE=0
 for arg in "$@"; do
