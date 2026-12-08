@@ -182,15 +182,8 @@ enum Diagnostics {
     /// `open "Menubar Mixer.app" --args --debug-open <out.png>`: clicks the status item, logs what the panel
     /// shows, and saves the panel window's rendering. For checking the real MenuBarExtra without a screenshot.
     static func scheduleDebugOpen(png: String?) {
-        func findButton(_ v: NSView) -> NSButton? {
-            if let b = v as? NSButton { return b }
-            for s in v.subviews { if let b = findButton(s) { return b } }
-            return nil
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            guard let bar = NSApp.windows.first(where: { String(describing: type(of: $0)).contains("StatusBar") }),
-                  let button = bar.contentView.flatMap(findButton) else { log("debug-open: no status button found"); return }
-            button.performClick(nil)
+            guard StatusItem.click() else { log("debug-open: no status button found"); return }
             log("debug-open: clicked status item")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 let m = MixerModel.current
@@ -204,7 +197,7 @@ enum Diagnostics {
                 }
                 // `--debug-close` clicks the status item again, to check what happens when the panel closes.
                 if CommandLine.arguments.contains("--debug-close") {
-                    button.performClick(nil)
+                    StatusItem.click()
                     log("debug-open: clicked status item again to close")
                 }
             }
