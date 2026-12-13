@@ -10,6 +10,8 @@ final class MixerModel: ObservableObject {
 
     @Published private(set) var outputs: [OutputDevice] = []
     @Published private(set) var currentOutputID = AudioDeviceID(kAudioObjectUnknown)
+    @Published private(set) var inputs: [InputDevice] = []
+    @Published private(set) var currentInputID = AudioDeviceID(kAudioObjectUnknown)
     @Published private(set) var masterVolume: Float = 0.5
     @Published private(set) var masterMuted = false
     /// Output devices whose own system mute is on; an app routed to one of these is silent however loud its slider is.
@@ -22,6 +24,11 @@ final class MixerModel: ObservableObject {
     @Published var liveMeters: Bool {
         didSet { UserDefaults.standard.set(liveMeters, forKey: Keys.liveMeters); reconcile() }
     }
+    /// The volume shown in the menu bar icon while you scroll on it; nil the rest of the time.
+    @Published private(set) var scrollFeedback: Float?
+    @Published var hotKeyEnabled: Bool {
+        didSet { UserDefaults.standard.set(hotKeyEnabled, forKey: Keys.hotKey); HotKey.shared.apply() }
+    }
     @Published var panelVisible = false {
         didSet { if panelVisible != oldValue { panelVisibilityChanged() } }
     }
@@ -31,12 +38,14 @@ final class MixerModel: ObservableObject {
     }
 
     var currentOutput: OutputDevice? { outputs.first { $0.id == currentOutputID } }
+    var currentInput: InputDevice? { inputs.first { $0.id == currentInputID } }
 
     // MARK: Internals
 
     private enum Keys {
         static let channels = "channelSettings"
         static let liveMeters = "liveMeters"
+        static let hotKey = "globalShortcut"
         static let askedPermission = "askedAudioPermission"
     }
     private struct Saved: Codable { var volume: Float; var muted: Bool; var output: String? }
@@ -61,6 +70,7 @@ final class MixerModel: ObservableObject {
     init(live: Bool = true) {
         isLive = live
         liveMeters = UserDefaults.standard.object(forKey: Keys.liveMeters) as? Bool ?? true
+        hotKeyEnabled = UserDefaults.standard.object(forKey: Keys.hotKey) as? Bool ?? true
         guard live else { return }
         Self.current = self
         loadSaved()
@@ -69,6 +79,8 @@ final class MixerModel: ObservableObject {
         permission = AudioCapturePermission.status()
         log("started; permission=\(permission) output=\(currentOutput?.name ?? "?")")
 
+        let defaultIn = CA.address(kAudioHardwarePropertyDefaultInputDevice)
+        systemListener.add(CA.system, defaultIn) { [weak self] in self?.refreshDevices() }
         let defaultOut = CA.address(kAudioHardwarePropertyDefaultOutputDevice)
         let devices = CA.address(kAudioHardwarePropertyDevices)
         let processList = CA.address(kAudioHardwarePropertyProcessObjectList)
@@ -100,7 +112,7 @@ final class MixerModel: ObservableObject {
     }
 
     /// Canned data for layout snapshots; never touches CoreAudio.
-    static func mock(permission: AudioPermission = .authorized) -> MixerModel {
+    static func mock(permission: AudioPermission = .authorized, many: Bool = false) -> MixerModel {
         let m = MixerModel(live: false)
         m.outputs = [
             OutputDevice(id: 1, uid: "a", name: "CMF Buds Pro 2", transport: kAudioDeviceTransportTypeBluetooth),
@@ -108,19 +120,35 @@ final class MixerModel: ObservableObject {
             OutputDevice(id: 3, uid: "c", name: "LG UltraFine", transport: kAudioDeviceTransportTypeDisplayPort),
         ]
         m.currentOutputID = 1
+        m.inputs = [
+            InputDevice(id: 11, uid: "mic-a", name: "MacBook Pro Microphone", transport: kAudioDeviceTransportTypeBuiltIn),
+            InputDevice(id: 12, uid: "mic-b", name: "CMF Buds Pro 2", transport: kAudioDeviceTransportTypeBluetooth),
+        ]
+        m.currentInputID = 11
         m.masterVolume = 0.62
         m.permission = permission
-        func ch(_ name: String, _ path: String, _ v: Float, _ muted: Bool, _ level: Float, out: String? = nil) -> AppChannel {
+        func ch(_ name: String, _ path: String, _ v: Float, _ muted: Bool, _ level: Float, out: String? = nil, limiting: Bool = false) -> AppChannel {
             let c = AppChannel(host: HostApp(path: path, bundleID: name, name: name), volume: v, muted: muted, outputUID: out)
             c.status = permission == .authorized ? .active : .needsPermission
             c.meter.level = level
+            c.meter.peak = min(1, level + 0.12)
+            c.meter.limiting = limiting
             return c
         }
         m.channels = [
             ch("Spotify", "/Applications/Spotify.app", 0.8, false, 0.72),
-            ch("Google Chrome", "/Applications/Google Chrome.app", 0.35, false, 0.4, out: "b"),
+            ch("Brave Browser", "/Applications/Brave Browser.app", 1.6, false, 0.9, limiting: true),
+            ch("Microsoft Teams", "/Applications/Microsoft Teams.app", 0.55, false, 0.4, out: "b"),
             ch("Safari", "/Applications/Safari.app", 1, true, 0),
         ]
+        if many {
+            m.channels += [
+                ch("Music", "/System/Applications/Music.app", 1, false, 0.6),
+                ch("Google Chrome", "/Applications/Google Chrome.app", 0.3, false, 0.25),
+                ch("Podcasts", "/System/Applications/Podcasts.app", 1.2, false, 0.5),
+                ch("TV", "/System/Applications/TV.app", 0.7, false, 0.35),
+            ]
+        }
         return m
     }
 
@@ -139,6 +167,13 @@ final class MixerModel: ObservableObject {
             preMuteVolume = nil
             attachDeviceListener(cur)
             log("default output → \(currentOutput?.name ?? "?") (\(cur))")
+        }
+        let ins = Devices.inputs()
+        if ins != inputs { inputs = ins }
+        let curIn = Devices.defaultInput()
+        if curIn != currentInputID {
+            currentInputID = curIn
+            log("default input → \(currentInput?.name ?? "?") (\(curIn))")
         }
         refreshMutedOutputs()
         refreshMaster()
@@ -174,6 +209,21 @@ final class MixerModel: ObservableObject {
         Devices.setVolume(currentOutputID, v)
     }
 
+    private var scrollFeedbackWork: DispatchWorkItem?
+
+    /// Scrolling on the menu bar icon. The icon shows the level while you scroll and settles back afterwards.
+    func nudgeMasterVolume(by delta: Float) {
+        guard masterAdjustable, delta != 0 else { return }
+        let base = masterMuted ? 0 : masterVolume
+        let v = max(0, min(1, base + delta))
+        setMasterVolume(v)
+        scrollFeedback = v
+        scrollFeedbackWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.scrollFeedback = nil }
+        scrollFeedbackWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
     func toggleMasterMute() { setMasterMuted(!masterMuted) }
 
     private func setMasterMuted(_ muted: Bool) {
@@ -192,6 +242,11 @@ final class MixerModel: ObservableObject {
         }
     }
 
+    func selectInput(_ device: InputDevice) {
+        guard device.id != currentInputID else { return }
+        if isLive { Devices.setDefaultInput(device.id) } else { currentInputID = device.id }
+    }
+
     func selectOutput(_ device: OutputDevice) {
         guard device.id != currentOutputID else { return }
         if isLive { Devices.setDefaultOutput(device.id) } else { currentOutputID = device.id }
@@ -200,7 +255,7 @@ final class MixerModel: ObservableObject {
     // MARK: Per-app volume
 
     func setVolume(_ channel: AppChannel, _ v: Float) {
-        channel.volume = max(0, min(1, v))
+        channel.volume = max(0, min(AppChannel.maxVolume, v))
         if channel.muted && v > 0 { channel.muted = false }
         applyChange(channel)
     }
@@ -248,7 +303,7 @@ final class MixerModel: ObservableObject {
 
     private func schedulePersist(_ channel: AppChannel) {
         let key = channel.host.persistKey
-        if channel.volume >= 0.999 && !channel.muted && channel.outputUID == nil { saved[key] = nil } else { saved[key] = Saved(volume: channel.volume, muted: channel.muted, output: channel.outputUID) }
+        if abs(channel.volume - 1) < 0.001 && !channel.muted && channel.outputUID == nil { saved[key] = nil } else { saved[key] = Saved(volume: channel.volume, muted: channel.muted, output: channel.outputUID) }
         persistWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.flushSaved() }
         persistWork = work
@@ -396,6 +451,8 @@ final class MixerModel: ObservableObject {
         ch.tap = nil
         ch.displayLevel = 0
         if ch.meter.level != 0 { ch.meter.level = 0 }
+        if ch.meter.peak != 0 { ch.meter.peak = 0 }
+        if ch.meter.limiting { ch.meter.limiting = false }
     }
 
     private func stopAllTaps() { channels.forEach(stopTap) }
@@ -417,7 +474,7 @@ final class MixerModel: ObservableObject {
             refreshDevices()
             refreshLoginItem()
             reconcile()
-            let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in self?.updateMeters() }
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.updateMeters() }
             RunLoop.main.add(t, forMode: .common)
             meterTimer = t
         } else {
@@ -429,15 +486,25 @@ final class MixerModel: ObservableObject {
         }
     }
 
+    /// Meter ballistics at 60 Hz: a quick rise, a ~200 ms fall, and a peak tick that holds for 0.8 s before dropping.
     private func updateMeters() {
+        let now = CACurrentMediaTime()
         for ch in channels {
             guard let tap = ch.tap else { continue }
             let peak = tap.takePeak()
             let db = 20 * log10(max(peak, 1e-5))
             let target = max(0, min(1, (db + 54) / 54))
-            ch.displayLevel = target > ch.displayLevel ? target * 0.65 + ch.displayLevel * 0.35 : ch.displayLevel * 0.86
+            ch.displayLevel = target > ch.displayLevel ? target * 0.7 + ch.displayLevel * 0.3 : ch.displayLevel * 0.92
             let shown = ch.displayLevel < 0.015 ? 0 : ch.displayLevel
-            if abs(shown - ch.meter.level) > 0.004 { ch.meter.level = shown }
+            if abs(shown - ch.meter.level) > 0.002 { ch.meter.level = shown }
+
+            var hold = ch.meter.peak
+            if shown >= hold { hold = shown; ch.peakHoldAt = now } else if now - ch.peakHoldAt > 0.8 { hold = max(shown, hold - 0.012) }
+            if abs(hold - ch.meter.peak) > 0.002 || (hold == 0 && ch.meter.peak != 0) { ch.meter.peak = hold }
+
+            if tap.takeLimiterReduction() > 0.3 { ch.limitedAt = now }
+            let limiting = now - ch.limitedAt < 0.35
+            if limiting != ch.meter.limiting { ch.meter.limiting = limiting }
         }
     }
 

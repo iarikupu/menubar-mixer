@@ -3,40 +3,75 @@ import SwiftUI
 
 struct MixerApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    @StateObject private var model = MixerModel()
+    /// `--mock [--many|--empty]` shows canned apps in the real panel, for checking the design with real glass.
+    @StateObject private var model: MixerModel = {
+        let args = CommandLine.arguments
+        guard args.contains("--mock") else { return MixerModel() }
+        let m = MixerModel.mock(many: args.contains("--many"))
+        if args.contains("--empty") { m.setChannelsForSnapshot([]) }
+        return m
+    }()
 
     var body: some Scene {
         MenuBarExtra {
-            PanelView(model: model)
+            PanelView(model: model).modifier(MotionPreference())
         } label: {
-            Image(nsImage: Self.menuBarIcon(muted: model.masterMuted))
+            Image(nsImage: Self.menuBarIcon(muted: model.masterMuted, scrolling: model.scrollFeedback))
         }
         .menuBarExtraStyle(.window)
     }
 
     /// Drawn at an explicit point size: a bare SF Symbol in a MenuBarExtra renders a size smaller than the system's own items.
-    private static func menuBarIcon(muted: Bool) -> NSImage {
-        let name = muted ? "speaker.slash.fill" : "slider.vertical.3"
+    /// While you scroll on it, the icon becomes a speaker whose waves fill with the volume.
+    private static func menuBarIcon(muted: Bool, scrolling volume: Float?) -> NSImage {
         let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .medium)
-        let image = NSImage(systemSymbolName: name, accessibilityDescription: "Menubar Mixer")?.withSymbolConfiguration(config)
-        image?.isTemplate = true
-        return image ?? NSImage()
+        let image: NSImage?
+        if let volume {
+            image = NSImage(systemSymbolName: volume == 0 ? "speaker.slash.fill" : "speaker.wave.3.fill",
+                            variableValue: Double(volume), accessibilityDescription: "Volume")
+        } else {
+            image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "slider.vertical.3", accessibilityDescription: "Menubar Mixer")
+        }
+        let sized = image?.withSymbolConfiguration(config)
+        sized?.isTemplate = true
+        return sized ?? NSImage()
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        StatusItem.installScrollToChangeVolume()
+        HotKey.shared.apply()
+    }
+
     /// Opening the app again while it runs (Finder, Spotlight, Launchpad) shows the panel, so it stays reachable
     /// when macOS hides the menu bar icon behind the notch or a crowded menu bar.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard let model = MixerModel.current, !model.panelVisible else { return false }
+        if MixerModel.current?.panelVisible != true { PanelPresenter.open(reason: "reopened") }
+        return false
+    }
+}
+
+/// Opens and closes the panel from outside the menu bar icon (reopening the app, the keyboard shortcut).
+enum PanelPresenter {
+    static func toggle(reason: String) {
+        if MixerModel.current?.panelVisible == true { close() } else { open(reason: reason) }
+    }
+
+    static func open(reason: String) {
+        guard let model = MixerModel.current else { return }
         if StatusItem.isVisible {
-            log("reopened: opening panel")
+            log("\(reason): opening panel")
+            NSApp.activate(ignoringOtherApps: true)
             StatusItem.click()
         } else {
-            log("reopened: menu bar icon hidden, opening panel in its own window")
+            log("\(reason): menu bar icon hidden, opening panel in its own window")
             FallbackPanel.show(model: model)
         }
-        return false
+    }
+
+    static func close() {
+        if FallbackPanel.isShown { FallbackPanel.hide() } else { StatusItem.click() }
     }
 }
 
@@ -59,5 +94,23 @@ enum StatusItem {
         guard let button = window?.contentView.flatMap(findButton) else { return false }
         button.performClick(nil)
         return true
+    }
+
+    private static var scrollMonitor: Any?
+
+    /// Scrolling on the menu bar icon changes the system volume. Scroll events over our own status item
+    /// window are delivered to this app, so a local monitor sees them without any extra permission.
+    static func installScrollToChangeVolume() {
+        guard scrollMonitor == nil else { return }
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            guard let w = event.window, String(describing: type(of: w)).contains("StatusBar"),
+                  let model = MixerModel.current else { return event }
+            // Trackpads report points (a slow swipe is ~200), wheels report notches: one notch is 1/16, like the volume keys.
+            var step = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.003 : event.scrollingDeltaY * 0.0625
+            // Natural scrolling flips the deltas; "fingers up" should always mean louder.
+            if event.isDirectionInvertedFromDevice { step = -step }
+            model.nudgeMasterVolume(by: Float(step))
+            return nil
+        }
     }
 }

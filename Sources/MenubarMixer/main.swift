@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 let args = CommandLine.arguments
-if args.count > 1 && args[1] != "--debug-open" {
+if args.count > 1 && !args[1].hasPrefix("--") {
     switch args[1] {
     case "diag":
         Diagnostics.run()

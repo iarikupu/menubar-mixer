@@ -5,6 +5,10 @@ import Foundation
 /// Drives only the level-meter view, so 30 Hz updates don't re-render the whole row.
 final class MeterModel: ObservableObject {
     @Published var level: Float = 0
+    /// Recent peak, held briefly and then falling, drawn as a tick on the meter.
+    @Published var peak: Float = 0
+    /// True while the limiter is holding a boosted app's peaks down.
+    @Published var limiting = false
 }
 
 /// One row in the mixer: an application that is (or just was) playing audio.
@@ -37,6 +41,8 @@ final class AppChannel: ObservableObject, Identifiable {
     var lastPlaying = Date()
     var retryAfter = Date.distantPast
     var displayLevel: Float = 0
+    var peakHoldAt: CFTimeInterval = 0
+    var limitedAt: CFTimeInterval = 0
 
     init(host: HostApp, volume: Float = 1, muted: Bool = false, outputUID: String? = nil) {
         id = host.path
@@ -47,9 +53,22 @@ final class AppChannel: ObservableObject, Identifiable {
         self.outputUID = outputUID
     }
 
-    /// Slider position → linear gain. A squared taper puts more of the slider's travel where the ear
-    /// is sensitive (50% ≈ −12 dB), and 100% is exactly unity so an untouched app is bit-transparent.
-    var gain: Float { muted ? 0 : volume * volume }
+    /// Highest volume: 200%, which is +12 dB of boost for quiet apps (a limiter keeps it from clipping).
+    static let maxVolume: Float = 2
 
-    var needsTap: Bool { muted || volume < 0.999 || outputUID != nil }
+    /// Volume → linear gain. Up to 100% a squared taper puts more of the slider's travel where the ear is
+    /// sensitive (50% ≈ −12 dB) and 100% is exactly unity, so an untouched app is bit-transparent.
+    /// Above 100% each step adds the same number of decibels, up to +12 dB at 200%.
+    var gain: Float {
+        if muted { return 0 }
+        if volume <= 1 { return volume * volume }
+        return pow(10, (volume - 1) * 12 / 20)
+    }
+
+    var isBoosted: Bool { volume > 1.001 && !muted }
+
+    var needsTap: Bool { muted || abs(volume - 1) > 0.001 || outputUID != nil }
+
+    /// The app icon's own colour, used for this row's slider, route chip and mute button.
+    lazy var tint: AppTint = AppTint(icon: icon)
 }

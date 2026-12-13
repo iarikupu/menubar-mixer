@@ -32,6 +32,29 @@ struct OutputDevice: Identifiable, Equatable {
     }
 }
 
+/// A microphone or other audio input.
+struct InputDevice: Identifiable, Equatable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let transport: UInt32
+
+    var symbol: String {
+        let lower = name.lowercased()
+        switch transport {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            if lower.contains("buds") || lower.contains("pods") || lower.contains("cmf") { return "earbuds" }
+            return "headphones"
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort:
+            return "display"
+        case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate:
+            return "waveform"
+        default:
+            return lower.contains("camera") ? "web.camera" : "mic"
+        }
+    }
+}
+
 enum Devices {
     static let virtualMainVolume: AudioObjectPropertySelector = 0x766D_7663 // 'vmvc'
 
@@ -46,6 +69,35 @@ enum Devices {
         CA.set(CA.system, CA.address(kAudioHardwarePropertyDefaultSystemOutputDevice), id)
         if a != noErr { log("setDefaultOutput(\(id)) failed: \(fourCC(a))") }
         return a == noErr
+    }
+
+    static func defaultInput() -> AudioDeviceID {
+        CA.get(CA.system, CA.address(kAudioHardwarePropertyDefaultInputDevice)) ?? AudioDeviceID(kAudioObjectUnknown)
+    }
+
+    @discardableResult
+    static func setDefaultInput(_ id: AudioDeviceID) -> Bool {
+        let a = CA.set(CA.system, CA.address(kAudioHardwarePropertyDefaultInputDevice), id)
+        if a != noErr { log("setDefaultInput(\(id)) failed: \(fourCC(a))") }
+        return a == noErr
+    }
+
+    static func hasInput(_ id: AudioDeviceID) -> Bool {
+        var a = CA.address(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+        var size: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(id, &a, 0, nil, &size) == noErr && size > 0
+    }
+
+    static func inputs() -> [InputDevice] {
+        let ids: [AudioDeviceID] = CA.getArray(CA.system, CA.address(kAudioHardwarePropertyDevices))
+        return ids.compactMap { id in
+            guard hasInput(id) else { return nil }
+            if let hidden: UInt32 = CA.get(id, CA.address(kAudioDevicePropertyIsHidden)), hidden != 0 { return nil }
+            let uid = uid(id)
+            if uid.isEmpty || uid.hasPrefix(AppTap.aggregateUIDPrefix) { return nil }
+            let transport: UInt32 = CA.get(id, CA.address(kAudioDevicePropertyTransportType)) ?? 0
+            return InputDevice(id: id, uid: uid, name: name(id), transport: transport)
+        }
     }
 
     static func uid(_ id: AudioObjectID) -> String { CA.string(id, kAudioDevicePropertyDeviceUID) }

@@ -21,10 +21,12 @@ final class AppTap {
     let monitorOnly: Bool
 
     /// Realtime-shared floats: [0] target gain, [1] current gain, [2] output peak since last read,
-    /// [3] frames seen, [4] input (pre-gain) peak since last read.
+    /// [3] frames seen, [4] input (pre-gain) peak since last read, [5] limiter gain (1 = idle),
+    /// [6] lowest limiter gain since last read.
     private let shared: UnsafeMutablePointer<Float>
     private struct ChannelRef { var base: UnsafeMutablePointer<Float>?; var stride: Int; var frames: Int }
     private let scratch: UnsafeMutablePointer<ChannelRef>
+    private let outScratch: UnsafeMutablePointer<ChannelRef>
     private static let maxChannels = 32
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -43,8 +45,12 @@ final class AppTap {
         shared.initialize(repeating: 0, count: 8)
         shared[0] = monitorOnly ? 0 : gain
         shared[1] = monitorOnly ? 0 : gain
+        shared[5] = 1
+        shared[6] = 1
         scratch = .allocate(capacity: Self.maxChannels)
         scratch.initialize(repeating: ChannelRef(base: nil, stride: 1, frames: 0), count: Self.maxChannels)
+        outScratch = .allocate(capacity: Self.maxChannels)
+        outScratch.initialize(repeating: ChannelRef(base: nil, stride: 1, frames: 0), count: Self.maxChannels)
         do { try start(name: name, startIO: startIO, monitorOnly: monitorOnly) } catch { teardown(); freeMemory(); throw error }
     }
 
@@ -56,6 +62,7 @@ final class AppTap {
     private func freeMemory() {
         shared.deallocate()
         scratch.deallocate()
+        outScratch.deallocate()
     }
 
     // MARK: Control (main thread)
@@ -71,6 +78,13 @@ final class AppTap {
     }
 
     var framesProcessed: Float { shared[3] }
+
+    /// Deepest limiter gain reduction since the previous call, in dB (0 = the limiter did nothing).
+    func takeLimiterReduction() -> Float {
+        let g = shared[6]
+        shared[6] = 1
+        return g >= 1 ? 0 : -20 * log10(max(g, 1e-4))
+    }
 
     /// Highest pre-gain input sample since the previous call (diagnostics).
     func takeInputPeak() -> Float {
@@ -118,9 +132,14 @@ final class AppTap {
 
         let shared = self.shared
         let scratch = self.scratch
+        let outScratch = self.outScratch
         let maxCh = Self.maxChannels
+        let rate = Float(CA.get(aggID, CA.address(kAudioDevicePropertyNominalSampleRate), as: Float64.self) ?? 48000)
+        // Limiter release: the gain recovers with a ~120 ms time constant once peaks drop below the ceiling.
+        let release = 1 - exp(-1 / (0.12 * max(rate, 8000)))
         let block: AudioDeviceIOBlock = { _, inInput, _, outOutput, _ in
-            AppTap.render(inInput: inInput, outOutput: outOutput, shared: shared, scratch: scratch, maxChannels: maxCh)
+            AppTap.render(inInput: inInput, outOutput: outOutput, shared: shared, scratch: scratch, outScratch: outScratch,
+                          maxChannels: maxCh, release: release)
         }
         status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil, block)
         guard status == noErr, procID != nil else { throw TapError.failed("AudioDeviceCreateIOProcIDWithBlock", status) }
@@ -196,12 +215,17 @@ final class AppTap {
 
     // MARK: Realtime render
 
+    /// Peaks above this are held down by the limiter (−1 dBFS), so boosted apps get louder without clipping.
+    static let limiterCeiling: Float = 0.891
+
     /// Runs on the HAL's IO thread: no allocation, no locks, no logging.
     private static func render(inInput: UnsafePointer<AudioBufferList>,
                                outOutput: UnsafeMutablePointer<AudioBufferList>,
                                shared: UnsafeMutablePointer<Float>,
                                scratch: UnsafeMutablePointer<ChannelRef>,
-                               maxChannels: Int) {
+                               outScratch: UnsafeMutablePointer<ChannelRef>,
+                               maxChannels: Int,
+                               release: Float) {
         // Flatten the input buffers into per-channel (base, stride) references.
         var nIn = 0
         let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInput))
@@ -227,15 +251,16 @@ final class AppTap {
         let g0 = shared[1]
         let g1 = shared[0]
         let step = (g1 - g0) / Float(frameCount)
-        var peak: Float = 0
         var inPeak: Float = 0
         var oc = 0
+        var nOut = 0
         for buf in outs {
             guard let data = buf.mData, buf.mNumberChannels > 0 else { continue }
             let ch = Int(buf.mNumberChannels)
             let frames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * ch)
             let out = data.assumingMemoryBound(to: Float.self)
             for c in 0..<ch {
+                if nOut < maxChannels { outScratch[nOut] = ChannelRef(base: out + c, stride: ch, frames: frames); nOut += 1 }
                 // Stereo in → stereo out; mono in → every channel; extra output channels stay silent.
                 let srcIndex = nIn == 1 ? 0 : oc
                 if srcIndex < nIn, let src = scratch[srcIndex].base {
@@ -246,10 +271,7 @@ final class AppTap {
                         let raw = src[i * sStride]
                         let ra = abs(raw)
                         if ra > inPeak { inPeak = ra }
-                        let v = raw * g
-                        out[i * ch + c] = v
-                        let a = abs(v)
-                        if a > peak { peak = a }
+                        out[i * ch + c] = raw * g
                         g += step
                     }
                     if n < frames { for i in n..<frames { out[i * ch + c] = 0 } }
@@ -259,6 +281,34 @@ final class AppTap {
                 oc += 1
             }
         }
+
+        // Linked peak limiter: one gain for all channels so the stereo image holds. Instant attack, smooth release.
+        // It only runs while boosting (or still recovering), so at 100% and below an app stays bit-transparent.
+        var env = shared[5]
+        var minEnv = shared[6]
+        var peak: Float = 0
+        let limiting = g0 > 1 || g1 > 1 || env < 1
+        for i in 0..<frameCount {
+            var m: Float = 0
+            for k in 0..<nOut where i < outScratch[k].frames {
+                if let b = outScratch[k].base { let a = abs(b[i * outScratch[k].stride]); if a > m { m = a } }
+            }
+            if limiting {
+                env += (1 - env) * release
+                if m * env > limiterCeiling { env = limiterCeiling / m }
+                if env < minEnv { minEnv = env }
+                if env < 0.9999 {
+                    for k in 0..<nOut where i < outScratch[k].frames {
+                        if let b = outScratch[k].base { b[i * outScratch[k].stride] *= env }
+                    }
+                } else { env = 1 }
+                m *= env
+            }
+            if m > peak { peak = m }
+        }
+        shared[5] = env
+        shared[6] = minEnv
+
         shared[1] = g1
         if peak > shared[2] { shared[2] = peak }
         if inPeak > shared[4] { shared[4] = inPeak }

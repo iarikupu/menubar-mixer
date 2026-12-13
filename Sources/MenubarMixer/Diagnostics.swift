@@ -109,14 +109,16 @@ enum Diagnostics {
             guard let me = waitFor("our own audio process object", { AudioProcs.list().first { $0.pid == getpid() } }) else { tap.stop(); return }
             let monitor = try AppTap(processObjects: [me.objectID], outputUID: out.uid, name: "monitor", gain: 0, monitorOnly: true)
             _ = tap.takeInputPeak(); _ = monitor.takeInputPeak()
-            for gain: Float in [1.0, 0.5, 0.25, 0.0, 1.0] {
+            // Gains above 1 are the boost range: once the output would pass the limiter ceiling it should be held there.
+            for gain: Float in [1.0, 0.5, 0.25, 0.0, 1.0, 2.0, 4.0, 8.0, 1.0] {
                 tap.setGain(gain)
                 Thread.sleep(forTimeInterval: 0.6)
                 _ = tap.takeInputPeak(); _ = monitor.takeInputPeak()
                 Thread.sleep(forTimeInterval: 1.2)
                 let inP = tap.takeInputPeak(), outP = monitor.takeInputPeak()
                 let ratio = inP > 0 ? outP / inP : 0
-                say(String(format: "gain %.2f → source peak %.3f, mixer output peak %.3f (ratio %.3f) frames=%.0f", gain, inP, outP, ratio, tap.framesProcessed))
+                let limited = tap.takeLimiterReduction()
+                say(String(format: "gain %.2f → source peak %.3f, mixer output peak %.3f (ratio %.3f) limiter %.1f dB frames=%.0f", gain, inP, outP, ratio, limited, tap.framesProcessed))
             }
             monitor.stop(); tap.stop()
             say("done")
@@ -181,20 +183,45 @@ enum Diagnostics {
 
     /// `open "Menubar Mixer.app" --args --debug-open <out.png>`: clicks the status item, logs what the panel
     /// shows, and saves the panel window's rendering. For checking the real MenuBarExtra without a screenshot.
+    private typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+
+    /// Saves the panel window. Prefers the window server's own composite of the window (real glass and vibrancy,
+    /// via the legacy CGWindowListCreateImage looked up at runtime: an app may capture its own windows), and falls back
+    /// to an offscreen render of the view.
+    private static func savePanel(to png: String) {
+        guard let w = NSApp.windows.filter({ $0.isVisible && !String(describing: type(of: $0)).contains("StatusBar") }).max(by: { $0.frame.height < $1.frame.height }) else { return }
+        let url = URL(fileURLWithPath: png)
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") {
+            let fn = unsafeBitCast(sym, to: WindowImageFn.self)
+            // .optionIncludingWindow = 8, .boundsIgnoreFraming | .bestResolution = 1 | 8
+            if let img = fn(.null, 8, UInt32(w.windowNumber), 9)?.takeRetainedValue(), img.width > 4 {
+                try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: url)
+                log("debug-open: saved \(png) (window server)")
+                return
+            }
+        }
+        guard let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
+        log("debug-open: saved \(png) (offscreen)")
+    }
+
     static func scheduleDebugOpen(png: String?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             guard StatusItem.click() else { log("debug-open: no status button found"); return }
             log("debug-open: clicked status item")
+            // `--debug-frames <prefix>` also saves the opening animation as numbered frames.
+            if let i = CommandLine.arguments.firstIndex(of: "--debug-frames"), i + 1 < CommandLine.arguments.count {
+                let prefix = CommandLine.arguments[i + 1]
+                for (n, t) in [0.02, 0.08, 0.14, 0.22, 0.32, 0.45, 0.65, 1.0].enumerated() {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + t) { savePanel(to: "\(prefix)-\(n).png") }
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 let m = MixerModel.current
                 log("debug-open: panelVisible=\(m?.panelVisible ?? false) channels=\(m?.channels.map { "\($0.host.name)=\($0.volume) status=\($0.status) level=\(String(format: "%.2f", $0.meter.level))" } ?? [])")
                 for w in NSApp.windows { log("debug-open: window \(type(of: w)) frame=\(NSStringFromRect(w.frame)) visible=\(w.isVisible) key=\(w.isKeyWindow)") }
-                if let png, let w = NSApp.windows.filter({ $0.isVisible && !String(describing: type(of: $0)).contains("StatusBar") }).max(by: { $0.frame.height < $1.frame.height }),
-                   let v = w.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
-                    v.cacheDisplay(in: v.bounds, to: rep)
-                    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: png))
-                    log("debug-open: saved \(png)")
-                }
+                if let png { savePanel(to: png) }
                 // `--debug-close` clicks the status item again, to check what happens when the panel closes.
                 if CommandLine.arguments.contains("--debug-close") {
                     StatusItem.click()
