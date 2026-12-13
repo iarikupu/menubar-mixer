@@ -48,6 +48,10 @@ For each playing app, `CATapDescription` + `AudioHardwareCreateProcessTap` taps 
 
 Every app gets its own aggregate device, so each app can also be routed to a different speaker. While the panel is open, apps you haven't adjusted get a listen-only tap that only feeds the level meter and leaves their audio untouched. These taps are removed a few seconds after the panel closes, so they cost no battery in the background. Turn off *Live level meters* in the ⋯ menu to skip them entirely. Adjusting or re-routing an app takes over all of its audio.
 
+Above 100% the gain is followed by a linked peak limiter (one gain for both channels, instant attack, ~120 ms release) that holds peaks at −1 dBFS, so a boosted app gets louder without clipping. At or below 100% the limiter is idle and the audio is untouched.
+
+The ⌃⌥M shortcut uses Carbon's hot key API and scrolling on the icon is handled by the app's own status item, so neither needs Accessibility permission. If another app already uses ⌃⌥M, turn the shortcut off in the ⋯ menu.
+
 Settings are stored in UserDefaults. ⋯ → *Launch at login* uses `SMAppService`, and macOS may ask you to approve it under Login Items.
 
 ## Limits
