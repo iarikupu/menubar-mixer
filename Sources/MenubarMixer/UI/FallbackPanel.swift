@@ -4,7 +4,7 @@ import SwiftUI
 /// The panel in a window of its own, pinned to the top-right corner. Used when the app is opened again while macOS
 /// hides the menu bar icon (behind the notch or a crowded menu bar): a MenuBarExtra panel closes at once without a visible icon.
 final class FallbackPanel: NSPanel {
-    private static var shared: FallbackPanel?
+    fileprivate static var shared: FallbackPanel?
 
     static func show(model: MixerModel) {
         let panel = shared ?? FallbackPanel(model: model)
@@ -25,6 +25,7 @@ final class FallbackPanel: NSPanel {
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         contentView = NSHostingView(rootView: PanelView(model: model)
+            .modifier(MotionPreference())
             .background(PanelBackground())
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)))
         // The hosting view resizes the window as the content grows (device list, more apps); keep the top edge in place.
@@ -60,4 +61,9 @@ private struct PanelBackground: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+extension FallbackPanel {
+    static var isShown: Bool { shared?.isVisible == true }
+    static func hide() { shared?.orderOut(nil) }
 }
