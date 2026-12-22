@@ -71,6 +71,12 @@ struct PanelView: View {
                 Toggle("Live level meters", isOn: $model.liveMeters)
                 Toggle("Open with \(HotKey.display)", isOn: $model.hotKeyEnabled)
                 Divider()
+                Toggle("Lower other apps during calls", isOn: $model.autoDuck)
+                Picker("Lower them by", selection: $model.duckLevel) {
+                    ForEach(MixerModel.duckLevels, id: \.gain) { Text($0.label).tag($0.gain) }
+                }
+                .disabled(!model.autoDuck)
+                Divider()
                 Button("Open log file") { model.openLog() }
                 Button("Quit Menubar Mixer") { NSApp.terminate(nil) }.keyboardShortcut("q")
             } label: {
@@ -334,6 +340,9 @@ struct AppRow: View {
     private var valueText: some View {
         let boosted = channel.isBoosted
         return HStack(spacing: 4) {
+            if channel.ducked && !channel.muted {
+                DuckBadge(call: model.callApp)
+            }
             if channel.meter.limiting && boosted {
                 LimitBadge()
             }
@@ -341,7 +350,9 @@ struct AppRow: View {
                 .font(Theme.value)
                 .foregroundStyle(boosted ? Theme.boost : Color.secondary)
                 .contentTransition(.numericText(value: Double(channel.volume)))
+                .fixedSize()
         }
+        .layoutPriority(1)
         .onTapGesture(count: 2) { model.resetVolume(channel) }
         .help(boosted ? "Boosted above 100%. A limiter keeps peaks from distorting. Double-click to reset to 100%."
                       : "Double-click to reset to 100%")
@@ -359,6 +370,13 @@ struct AppRow: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(channel.host.name).font(Theme.name).lineLimit(1)
                         .foregroundStyle(channel.muted ? .secondary : .primary)
+                    if channel.inCall {
+                        Image(systemName: "mic.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Theme.levelGood)
+                            .transition(.opacity.combined(with: .scale(scale: 0.6)))
+                            .help("\(channel.host.name) is using the microphone\(model.autoDuck ? ", so other apps are lowered" : "")")
+                    }
                     routeMenu
                     Spacer(minLength: 4)
                     valueText
@@ -387,6 +405,24 @@ struct AppRow: View {
         .animation(Theme.spring(reduce, response: 0.3, damping: 0.7), value: channel.muted)
         .animation(Theme.spring(reduce, response: 0.3), value: channel.isBoosted)
         .animation(.easeOut(duration: 0.15), value: channel.meter.limiting)
+        .animation(Theme.spring(reduce, response: 0.35), value: channel.ducked)
+        .animation(Theme.spring(reduce, response: 0.35), value: channel.inCall)
+    }
+}
+
+/// "Call" tag shown while auto-duck is lowering this app because another app is using the microphone.
+private struct DuckBadge: View {
+    var call: String?
+    var body: some View {
+        Text("CALL")
+            .font(.system(size: 8.5, weight: .heavy, design: .rounded))
+            .tracking(0.4)
+            .foregroundStyle(Theme.levelGood)
+            .padding(.horizontal, 4).padding(.vertical, 1)
+            .background(Capsule().strokeBorder(Theme.levelGood.opacity(0.6), lineWidth: 1))
+            .fixedSize()
+            .transition(.opacity.combined(with: .scale(scale: 0.8)))
+            .help("Lowered while \(call ?? "another app") uses the microphone. It comes back when the call ends.")
     }
 }
 
@@ -399,6 +435,7 @@ private struct LimitBadge: View {
             .foregroundStyle(Theme.boost)
             .padding(.horizontal, 4).padding(.vertical, 1)
             .background(Capsule().strokeBorder(Theme.boost.opacity(0.6), lineWidth: 1))
+            .fixedSize()
             .transition(.opacity.combined(with: .scale(scale: 0.8)))
             .help("The limiter is holding peaks down so the boost doesn’t distort.")
     }

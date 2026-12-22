@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// `MenubarMixer snapshot out.png [--dark] [--denied] [--unknown] [--empty] [--many] [--devices] [--mics] [--muted]` renders the panel with
+/// `MenubarMixer snapshot out.png [--dark] [--denied] [--unknown] [--empty] [--many] [--devices] [--mics] [--muted] [--call]` renders the panel with
 /// canned data so layouts can be checked without a display session. (Rendered through an offscreen NSHostingView so real controls draw.)
 enum Snapshot {
     @MainActor static func run(_ args: [String]) {
@@ -13,6 +13,7 @@ enum Snapshot {
         if args.contains("--empty") { model.setChannelsForSnapshot([]) }
         // Device 2 is the MacBook speakers, which Chrome is routed to in the mock.
         if args.contains("--muted") { model.setMutedOutputsForSnapshot([2]) }
+        if args.contains("--call") { model.simulateCallForSnapshot() }
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         NSApp.appearance = appearance
         let content = PanelView(model: model, showDevices: args.contains("--devices"), showInputs: args.contains("--mics"))

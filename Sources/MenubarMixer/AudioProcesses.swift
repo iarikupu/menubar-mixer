@@ -9,6 +9,8 @@ struct AudioProc {
     let pid: pid_t
     let bundleID: String
     let runningOutput: Bool
+    /// True while the process is recording from a microphone (a call, a meeting, a voice memo).
+    let runningInput: Bool
 }
 
 /// The user-facing application an audio process belongs to (browser helpers roll up into the browser).
@@ -27,7 +29,9 @@ enum AudioProcs {
         return ids.compactMap { id in
             guard let pid: pid_t = CA.get(id, CA.address(kAudioProcessPropertyPID)) else { return nil }
             let running: UInt32 = CA.get(id, CA.address(kAudioProcessPropertyIsRunningOutput)) ?? 0
-            return AudioProc(objectID: id, pid: pid, bundleID: CA.string(id, kAudioProcessPropertyBundleID), runningOutput: running != 0)
+            let input: UInt32 = CA.get(id, CA.address(kAudioProcessPropertyIsRunningInput)) ?? 0
+            return AudioProc(objectID: id, pid: pid, bundleID: CA.string(id, kAudioProcessPropertyBundleID),
+                             runningOutput: running != 0, runningInput: input != 0)
         }
     }
 

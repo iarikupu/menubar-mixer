@@ -29,6 +29,17 @@ final class MixerModel: ObservableObject {
     @Published var hotKeyEnabled: Bool {
         didSet { UserDefaults.standard.set(hotKeyEnabled, forKey: Keys.hotKey); HotKey.shared.apply() }
     }
+    /// Lower other apps while one is using the microphone (a call or meeting).
+    @Published var autoDuck: Bool {
+        didSet { UserDefaults.standard.set(autoDuck, forKey: Keys.autoDuck); reconcile() }
+    }
+    /// Gain multiplier for ducked apps.
+    @Published var duckLevel: Float {
+        didSet { UserDefaults.standard.set(duckLevel, forKey: Keys.duckLevel); reconcile() }
+    }
+    static let duckLevels: [(label: String, gain: Float)] = [("A little", 0.5), ("A lot", 0.25), ("Almost silent", 0.06)]
+    /// Name of the app on a call while auto-duck is lowering the others; nil otherwise.
+    @Published private(set) var callApp: String?
     @Published var panelVisible = false {
         didSet { if panelVisible != oldValue { panelVisibilityChanged() } }
     }
@@ -47,6 +58,8 @@ final class MixerModel: ObservableObject {
         static let liveMeters = "liveMeters"
         static let hotKey = "globalShortcut"
         static let askedPermission = "askedAudioPermission"
+        static let autoDuck = "autoDuck"
+        static let duckLevel = "duckLevel"
     }
     private struct Saved: Codable { var volume: Float; var muted: Bool; var output: String? }
 
@@ -64,6 +77,12 @@ final class MixerModel: ObservableObject {
     private var preMuteVolume: Float?
     private var permissionOverride: AudioPermission?
     private let removalGrace: TimeInterval = 4
+    /// Adjusted apps that went quiet keep their tap this long, so a pause and resume never plays at full volume.
+    private let holdDuration: TimeInterval = 180
+    /// Quiet adjusted apps whose rows are gone but whose taps are still held, keyed by channel id.
+    private var held: [String: AppChannel] = [:]
+    private var duckTimer: Timer?
+    private var micListener: CAListener?
 
     // MARK: Init
 
@@ -71,6 +90,8 @@ final class MixerModel: ObservableObject {
         isLive = live
         liveMeters = UserDefaults.standard.object(forKey: Keys.liveMeters) as? Bool ?? true
         hotKeyEnabled = UserDefaults.standard.object(forKey: Keys.hotKey) as? Bool ?? true
+        autoDuck = UserDefaults.standard.object(forKey: Keys.autoDuck) as? Bool ?? true
+        duckLevel = UserDefaults.standard.object(forKey: Keys.duckLevel) as? Float ?? 0.25
         guard live else { return }
         Self.current = self
         loadSaved()
@@ -96,6 +117,7 @@ final class MixerModel: ObservableObject {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             log("wake from sleep: rebuilding taps")
+            self?.releaseHeld()
             self?.stopAllTaps()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.refreshDevices(); self?.reconcile() }
         }
@@ -153,6 +175,11 @@ final class MixerModel: ObservableObject {
     }
 
     func setChannelsForSnapshot(_ list: [AppChannel]) { channels = list }
+    /// Snapshot: Teams is on a call and the other apps are lowered.
+    func simulateCallForSnapshot() {
+        callApp = "Microsoft Teams"
+        for ch in channels { if ch.host.name == "Microsoft Teams" { ch.inCall = true } else { ch.ducked = true } }
+    }
     func setMutedOutputsForSnapshot(_ ids: Set<AudioDeviceID>) { mutedOutputs = ids }
 
     // MARK: Master volume & output devices
@@ -169,7 +196,14 @@ final class MixerModel: ObservableObject {
             log("default output → \(currentOutput?.name ?? "?") (\(cur))")
         }
         let ins = Devices.inputs()
-        if ins != inputs { inputs = ins }
+        if ins != inputs {
+            inputs = ins
+            // Per-process mic changes aren't notified, but each microphone reports when any app starts or stops
+            // using it, which is how a call is noticed straight away.
+            let l = CAListener()
+            for d in ins { l.add(d.id, CA.address(kAudioDevicePropertyDeviceIsRunningSomewhere)) { [weak self] in self?.reconcile() } }
+            micListener = l
+        }
         let curIn = Devices.defaultInput()
         if curIn != currentInputID {
             currentInputID = curIn
@@ -333,7 +367,7 @@ final class MixerModel: ObservableObject {
         let procs = AudioProcs.list()
         AudioProcs.forgetPids(except: Set(procs.map(\.pid)))
 
-        struct Group { var host: HostApp; var all = Set<AudioObjectID>(); var running = Set<AudioObjectID>() }
+        struct Group { var host: HostApp; var all = Set<AudioObjectID>(); var running = Set<AudioObjectID>(); var input = false }
         var groups: [String: Group] = [:]
         let myBundle = Bundle.main.bundleIdentifier
         for p in procs where p.pid != getpid() {
@@ -341,12 +375,21 @@ final class MixerModel: ObservableObject {
             var g = groups[host.path] ?? Group(host: host)
             g.all.insert(p.objectID)
             if p.runningOutput { g.running.insert(p.objectID) }
+            if p.runningInput { g.input = true }
             groups[host.path] = g
         }
         syncProcessListeners(Set(procs.map(\.objectID)))
 
+        // Auto-duck: an app recording from a microphone is on a call, so every other app is lowered.
+        let caller = autoDuck && canTap ? groups.values.filter(\.input).map(\.host.name).sorted().first : nil
+        if callApp != caller {
+            log(caller.map { "call detected in \($0): lowering other apps" } ?? "call ended: restoring other apps")
+            callApp = caller
+        }
+        func duckTarget(_ id: String) -> Float { caller != nil && groups[id]?.input != true ? duckLevel : 1 }
+
         let now = Date()
-        for ch in channels {
+        for ch in channels + Array(held.values) {
             if let g = groups[ch.id] {
                 ch.allProcessObjects = g.all
                 ch.runningProcessObjects = g.running
@@ -363,8 +406,20 @@ final class MixerModel: ObservableObject {
         var next = channels
         var changed = false
         for (key, g) in groups where !g.running.isEmpty && !next.contains(where: { $0.id == key }) {
+            if let ch = held.removeValue(forKey: key) {
+                // Resuming within the hold time: its tap never stopped, so the first sound is already at its volume.
+                ch.isRunning = true
+                ch.lastPlaying = now
+                next.append(ch)
+                changed = true
+                log("+ \(g.host.name) resumed with its tap still held")
+                continue
+            }
             let s = saved[g.host.persistKey]
             let ch = AppChannel(host: g.host, volume: s?.volume ?? 1, muted: s?.muted ?? false, outputUID: s?.output)
+            // A new app joining during a call starts lowered rather than fading down from full volume.
+            ch.duckTarget = duckTarget(key)
+            ch.duck = ch.duckTarget
             ch.allProcessObjects = g.all
             ch.runningProcessObjects = g.running
             ch.isRunning = true
@@ -375,13 +430,72 @@ final class MixerModel: ObservableObject {
         }
         let leaving = next.filter { !$0.isRunning && now.timeIntervalSince($0.lastPlaying) > removalGrace }
         if !leaving.isEmpty {
-            for ch in leaving { stopTap(ch); log("- \(ch.host.name)") }
+            for ch in leaving {
+                if ch.isAdjusted, ch.tap != nil, !ch.allProcessObjects.isEmpty {
+                    ch.holdUntil = now.addingTimeInterval(holdDuration)
+                    held[ch.id] = ch
+                    log("- \(ch.host.name) (tap held for \(Int(holdDuration)) s)")
+                } else {
+                    stopTap(ch)
+                    log("- \(ch.host.name)")
+                }
+            }
             next.removeAll { ch in leaving.contains { $0 === ch } }
             changed = true
         }
         if changed { withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) { channels = next } }
 
+        // Held taps end once the hold runs out, the app quits, or it is no longer adjusted.
+        for (key, ch) in held where now > ch.holdUntil || ch.allProcessObjects.isEmpty || !ch.isAdjusted {
+            stopTap(ch)
+            held[key] = nil
+            log("released held tap for \(ch.host.name)")
+        }
+
+        var easing = false
+        for ch in channels + Array(held.values) {
+            let inCall = groups[ch.id]?.input == true
+            if ch.inCall != inCall { ch.inCall = inCall }
+            ch.duckTarget = duckTarget(ch.id)
+            let ducked = ch.duckTarget < 1
+            if ch.ducked != ducked { ch.ducked = ducked }
+            if ch.duck != ch.duckTarget { easing = true }
+        }
         for ch in channels { ensureTap(ch) }
+        for ch in held.values { ensureTap(ch) }
+        if easing { startDuckEasing() }
+    }
+
+    /// Eases each app's duck multiplier toward its target: about 0.3 s down when a call starts, about 1 s back up after.
+    private func startDuckEasing() {
+        guard duckTimer == nil else { return }
+        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.stepDuck() }
+        RunLoop.main.add(t, forMode: .common)
+        duckTimer = t
+    }
+
+    private func stepDuck() {
+        var moving = false
+        for ch in channels + Array(held.values) where ch.duck != ch.duckTarget {
+            // Ease in decibels so the fade sounds even.
+            let cur = 20 * log10(max(ch.duck, 1e-3)), target = 20 * log10(max(ch.duckTarget, 1e-3))
+            let rate: Float = target < cur ? 0.16 : 0.06
+            let next = cur + (target - cur) * rate
+            if abs(target - next) < 0.1 { ch.duck = ch.duckTarget } else { ch.duck = pow(10, next / 20); moving = true }
+            ch.tap?.setGain(ch.effectiveGain)
+        }
+        if !moving {
+            duckTimer?.invalidate()
+            duckTimer = nil
+            let summary = (channels + Array(held.values)).map { "\($0.host.name) ×\(String(format: "%.2f", $0.duck))" }.joined(separator: ", ")
+            log("duck settled: \(summary)")
+            reconcile() // drops taps that were only needed for ducking
+        }
+    }
+
+    private func releaseHeld() {
+        for ch in held.values { stopTap(ch) }
+        held.removeAll()
     }
 
     private func syncProcessListeners(_ live: Set<AudioObjectID>) {
@@ -427,17 +541,17 @@ final class MixerModel: ObservableObject {
                 log("rebuilding tap for \(ch.host.name) (output: \(tap.outputUID) → \(output.uid), uncovered process: \(!covered), mode change: \(wrongMode))")
                 stopTap(ch)
             } else {
-                tap.setGain(ch.gain)
+                tap.setGain(ch.effectiveGain)
                 if ch.status != .active { ch.status = .active }
                 return
             }
         }
         guard ch.isRunning, Date() >= ch.retryAfter else { return }
         do {
-            let tap = try AppTap(processObjects: Array(ch.allProcessObjects), outputUID: output.uid, name: ch.host.name, gain: ch.gain, monitorOnly: !ch.needsTap)
+            let tap = try AppTap(processObjects: Array(ch.allProcessObjects), outputUID: output.uid, name: ch.host.name, gain: ch.effectiveGain, monitorOnly: !ch.needsTap)
             ch.tap = tap
             ch.status = .active
-            log("tap on \(ch.host.name): \(tap.monitorOnly ? "listen-only" : "active"), \(ch.allProcessObjects.count) process(es), out=\(output.name), \(tap.formatSummary), gain=\(ch.gain)")
+            log("tap on \(ch.host.name): \(tap.monitorOnly ? "listen-only" : "active"), \(ch.allProcessObjects.count) process(es), out=\(output.name), \(tap.formatSummary), gain=\(ch.effectiveGain)")
         } catch {
             ch.retryAfter = Date().addingTimeInterval(5)
             ch.status = .failed("\(error)")
@@ -459,6 +573,7 @@ final class MixerModel: ObservableObject {
 
     private func shutdown() {
         flushSaved()
+        releaseHeld()
         stopAllTaps()
         log("shutdown")
     }
